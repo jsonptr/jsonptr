@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+-   **Breaking (0.9):** Automatic assignment expansion is limited to 127
+    container levels for JSON and 79 for TOML, counting from the document root.
+    Expansion beyond the limit fails before changing the destination. Existing
+    replacements and leaf-only insertions remain allowed at any depth; the
+    depth of caller-supplied subtrees is not inspected.
+-   **Breaking (0.9):** Added `assign::Error::ExpansionDepthExceeded` with
+    `position`, `offset` and `limit` fields. Downstream exhaustive matches on
+    `assign::Error` must handle the new variant.
+
 ## [0.8.2] 2026-08-20
 
 ### Fixed

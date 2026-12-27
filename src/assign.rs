@@ -15,6 +15,17 @@
 //! - All tokens not equal to `"0"` or `"-"` will be considered keys of an
 //!   object.
 //!
+//! Automatic expansion is limited to 127 container levels for JSON and 79 for
+//! TOML, counting from the document root (the root container is level one).
+//! These limits follow the conservative defaults of the corresponding parsers.
+//! If creating containers would exceed the limit, assignment returns
+//! [`Error::ExpansionDepthExceeded`] before changing the destination.
+//! Replacements and leaf-only insertions that create no containers remain
+//! allowed at any depth. The depth of the caller-supplied value is not counted:
+//! this is an expansion limit, not a depth validator for all values.
+//! It does not guarantee that operations on existing or supplied values, or on
+//! arbitrarily small thread stacks, cannot exhaust the stack.
+//!
 //! ## Usage
 //! [`Assign`] can be used directly or through the [`assign`](Pointer::assign)
 //! method of [`Pointer`].
@@ -61,6 +72,13 @@ use core::{
 ///   be considered an index of an array.
 /// - All tokens not equal to `"0"` or `"-"` will be considered keys of an
 ///   object.
+///
+/// Automatically created containers are limited to an absolute depth of 127
+/// for JSON and 79 for TOML, with the root container at depth one. Expansion
+/// that would exceed the limit fails without changing the destination.
+/// Replacements and leaf-only insertions that create no containers remain
+/// allowed at any depth, and the depth of the supplied value is not counted;
+/// see the [module documentation](self) for details.
 ///
 /// ## Examples
 ///
@@ -156,21 +174,33 @@ pub enum Error {
         /// The source [`OutOfBoundsError`]
         source: OutOfBoundsError,
     },
+
+    /// Automatic expansion would exceed the representation's container depth limit.
+    ExpansionDepthExceeded {
+        /// Position (index) of the first token requiring a new container.
+        position: usize,
+        /// Byte offset of the partial pointer starting with that token.
+        offset: usize,
+        /// Maximum absolute depth of automatically created containers.
+        limit: usize,
+    },
 }
 
 impl Error {
-    /// The position (token index) of the [`Token`](crate::Token) which was out of bounds
+    /// The position (token index) of the [`Token`](crate::Token) where assignment failed.
     pub fn position(&self) -> usize {
         match self {
-            Self::OutOfBounds { position, .. } | Self::FailedToParseIndex { position, .. } => {
-                *position
-            }
+            Self::OutOfBounds { position, .. }
+            | Self::FailedToParseIndex { position, .. }
+            | Self::ExpansionDepthExceeded { position, .. } => *position,
         }
     }
-    /// Offset (in bytes) of the partial pointer starting with the invalid token.
+    /// Byte offset of the partial pointer starting where assignment failed.
     pub fn offset(&self) -> usize {
         match self {
-            Self::OutOfBounds { offset, .. } | Self::FailedToParseIndex { offset, .. } => *offset,
+            Self::OutOfBounds { offset, .. }
+            | Self::FailedToParseIndex { offset, .. }
+            | Self::ExpansionDepthExceeded { offset, .. } => *offset,
         }
     }
 
@@ -189,6 +219,12 @@ impl Error {
     pub fn is_failed_to_parse_index(&self) -> bool {
         matches!(self, Self::FailedToParseIndex { .. })
     }
+
+    /// Returns `true` if the error is [`ExpansionDepthExceeded`](Self::ExpansionDepthExceeded).
+    #[must_use]
+    pub fn is_expansion_depth_exceeded(&self) -> bool {
+        matches!(self, Self::ExpansionDepthExceeded { .. })
+    }
 }
 
 impl fmt::Display for Error {
@@ -203,6 +239,10 @@ impl fmt::Display for Error {
             Self::OutOfBounds { offset, .. } => write!(
                 f,
                 "assign failed: json pointer token at offset {offset} is out of bounds",
+            ),
+            Self::ExpansionDepthExceeded { offset, limit, .. } => write!(
+                f,
+                "assign failed: expansion from json pointer token at offset {offset} would exceed container depth limit {limit}",
             ),
         }
     }
@@ -230,6 +270,9 @@ impl Diagnostic for Error {
             Error::OutOfBounds { source, .. } => {
                 format!("{} is out of bounds (len: {})", source.index, source.length)
             }
+            Error::ExpansionDepthExceeded { limit, .. } => {
+                format!("expansion from this token would exceed container depth limit {limit}")
+            }
         };
         Some(Box::new(once(Label::new(text, offset, len))))
     }
@@ -248,8 +291,29 @@ impl std::error::Error for Error {
         match self {
             Self::FailedToParseIndex { source, .. } => Some(source),
             Self::OutOfBounds { source, .. } => Some(source),
+            Self::ExpansionDepthExceeded { .. } => None,
         }
     }
+}
+
+// Each remaining token creates one container. Include the already traversed
+// prefix so successive assignments cannot grow a path past the limit. A leaf
+// insertion creates no containers and preserves existing-path behavior.
+#[cfg(any(feature = "json", feature = "toml"))]
+fn check_expansion(
+    remaining: &Pointer,
+    position: usize,
+    offset: usize,
+    limit: usize,
+) -> Result<(), Error> {
+    if !remaining.is_root() && (position > limit || remaining.tokens().count() > limit - position) {
+        return Err(Error::ExpansionDepthExceeded {
+            position,
+            offset,
+            limit,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(feature = "json")]
@@ -264,8 +328,14 @@ mod json {
     use core::mem;
     use serde_json::{map::Entry, Map, Value};
 
-    fn expand(mut remaining: &Pointer, mut value: Value) -> Value {
+    fn expand(
+        mut remaining: &Pointer,
+        mut value: Value,
+        position: usize,
+        offset: usize,
+    ) -> Result<Value, Error> {
         use alloc::vec;
+        super::check_expansion(remaining, position, offset, 127)?;
         while let Some((ptr, tok)) = remaining.split_back() {
             remaining = ptr;
             match tok.encoded() {
@@ -279,7 +349,7 @@ mod json {
                 }
             }
         }
-        value
+        Ok(value)
     }
     impl Assign for Value {
         type Value = Value;
@@ -305,8 +375,8 @@ mod json {
 
             let assigned = match dest {
                 Value::Array(array) => assign_array(token, tail, array, value, position, offset)?,
-                Value::Object(obj) => assign_object(token, tail, obj, value),
-                _ => assign_scalar(ptr, dest, value),
+                Value::Object(obj) => assign_object(token, tail, obj, value, position, offset)?,
+                _ => assign_scalar(ptr, dest, value, position, offset)?,
             };
             match assigned {
                 Assigned::Done(assignment) => {
@@ -372,7 +442,12 @@ mod json {
         } else {
             // element does not exist in the array.
             // we create the path and assign the value
-            let src = expand(remaining, src);
+            let src = expand(
+                remaining,
+                src,
+                position + 1,
+                offset + 1 + token.encoded().len(),
+            )?;
             array.push(src);
             Ok(Assigned::Done(None))
         }
@@ -384,12 +459,10 @@ mod json {
         remaining: &Pointer,
         obj: &'v mut Map<String, Value>,
         src: Value,
-    ) -> Assigned<'v, Value> {
-        // grabbing the entry of the token
-        let entry = obj.entry(token.to_string());
-        // adding token to the pointer buf
-
-        match entry {
+        position: usize,
+        offset: usize,
+    ) -> Result<Assigned<'v, Value>, Error> {
+        Ok(match obj.entry(token.to_string()) {
             Entry::Occupied(entry) => {
                 // if the entry exists, we either replace it or continue
                 let entry = entry.into_mut();
@@ -407,24 +480,32 @@ mod json {
                 }
             }
             Entry::Vacant(entry) => {
-                // if the entry does not exist, we create a value based on the
-                // remaining path with the src value as a leaf and assign it to the
-                // entry
-                entry.insert(expand(remaining, src));
+                // Acquiring a vacant entry does not insert anything. Preflight
+                // and construct the missing path before changing the object.
+                let src = expand(
+                    remaining,
+                    src,
+                    position + 1,
+                    offset + 1 + token.encoded().len(),
+                )?;
+                entry.insert(src);
                 Assigned::Done(None)
             }
-        }
+        })
     }
 
     fn assign_scalar<'v>(
         remaining: &Pointer,
         scalar: &'v mut Value,
         value: Value,
-    ) -> Assigned<'v, Value> {
+        position: usize,
+        offset: usize,
+    ) -> Result<Assigned<'v, Value>, Error> {
         // scalar values are always replaced at the current buf (with its token)
         // build the new src and we replace the value with it.
-        let replaced = Some(mem::replace(scalar, expand(remaining, value)));
-        Assigned::Done(replaced)
+        let value = expand(remaining, value, position, offset)?;
+        let replaced = Some(mem::replace(scalar, value));
+        Ok(Assigned::Done(replaced))
     }
 }
 
@@ -436,8 +517,14 @@ mod toml {
     use core::mem;
     use toml::{map::Entry, map::Map, Value};
 
-    fn expand(mut remaining: &Pointer, mut value: Value) -> Value {
+    fn expand(
+        mut remaining: &Pointer,
+        mut value: Value,
+        position: usize,
+        offset: usize,
+    ) -> Result<Value, Error> {
         use alloc::vec;
+        super::check_expansion(remaining, position, offset, 79)?;
         while let Some((ptr, tok)) = remaining.split_back() {
             remaining = ptr;
             match tok.encoded() {
@@ -451,7 +538,7 @@ mod toml {
                 }
             }
         }
-        value
+        Ok(value)
     }
 
     impl Assign for Value {
@@ -478,8 +565,8 @@ mod toml {
 
             let assigned = match dest {
                 Value::Array(array) => assign_array(token, tail, array, value, position, offset)?,
-                Value::Table(tbl) => assign_object(token, tail, tbl, value),
-                _ => assign_scalar(ptr, dest, value),
+                Value::Table(tbl) => assign_object(token, tail, tbl, value, position, offset)?,
+                _ => assign_scalar(ptr, dest, value, position, offset)?,
             };
             match assigned {
                 Assigned::Done(assignment) => {
@@ -546,7 +633,12 @@ mod toml {
         } else {
             // element does not exist in the array.
             // we create the path and assign the value
-            let src = expand(remaining, src);
+            let src = expand(
+                remaining,
+                src,
+                position + 1,
+                offset + 1 + token.encoded().len(),
+            )?;
             array.push(src);
             Ok(Assigned::Done(None))
         }
@@ -558,9 +650,10 @@ mod toml {
         remaining: &Pointer,
         obj: &'v mut Map<String, Value>,
         src: Value,
-    ) -> Assigned<'v, Value> {
-        // grabbing the entry of the token
-        match obj.entry(token.to_string()) {
+        position: usize,
+        offset: usize,
+    ) -> Result<Assigned<'v, Value>, Error> {
+        Ok(match obj.entry(token.to_string()) {
             Entry::Occupied(entry) => {
                 // if the entry exists, we either replace it or continue
                 let entry = entry.into_mut();
@@ -578,23 +671,31 @@ mod toml {
                 }
             }
             Entry::Vacant(entry) => {
-                // if the entry does not exist, we create a value based on the
-                // remaining path with the src value as a leaf and assign it to the
-                // entry
-                entry.insert(expand(remaining, src));
+                // As in the JSON backend, preflight before constructing and
+                // inserting into the vacant entry.
+                let src = expand(
+                    remaining,
+                    src,
+                    position + 1,
+                    offset + 1 + token.encoded().len(),
+                )?;
+                entry.insert(src);
                 Assigned::Done(None)
             }
-        }
+        })
     }
 
     fn assign_scalar<'v>(
         remaining: &Pointer,
         scalar: &'v mut Value,
         value: Value,
-    ) -> Assigned<'v, Value> {
+        position: usize,
+        offset: usize,
+    ) -> Result<Assigned<'v, Value>, Error> {
         // scalar values are always replaced at the current buf (with its token)
         // build the new src and we replace the value with it.
-        Assigned::Done(Some(mem::replace(scalar, expand(remaining, value))))
+        let value = expand(remaining, value, position, offset)?;
+        Ok(Assigned::Done(Some(mem::replace(scalar, value))))
     }
 }
 
